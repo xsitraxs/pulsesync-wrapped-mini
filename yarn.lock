@@ -909,9 +909,9 @@ __metadata:
   languageName: node
   linkType: hard
 
-"pulsesync-example-addon@workspace:.":
+"pulsesync-wrapped-mini@workspace:.":
   version: 0.0.0-use.local
-  resolution: "pulsesync-example-addon@workspace:."
+  resolution: "pulsesync-wrapped-mini@workspace:."
   dependencies:
     "@pulsesync/addon-sdk": "npm:0.20.1"
     "@types/node": "npm:26.6.6"
