@@ -9,6 +9,7 @@ export type WrappedStoreController = {
     recordDelta: (track: CurrentTrack, deltaSeconds: number, countedPlay: boolean, now?: number) => WrappedStore
     flush: (storage?: AddonStorage, logger?: AddonLogger) => Promise<void>
     clear: (storage?: AddonStorage) => Promise<WrappedStore>
+    isDirty: () => boolean
     resetMemory: () => void
 }
 
@@ -117,6 +118,10 @@ export function createStoreController(): WrappedStoreController {
                 notify()
                 return store
             })
+        },
+
+        isDirty() {
+            return dirty
         },
 
         resetMemory() {

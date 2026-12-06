@@ -13,7 +13,7 @@ export const settings = defineAddonSettings([
             period: {
                 type: SettingType.SELECT,
                 name: 'Период сводки',
-                description: 'За какой период показывать топ треков и артистов.',
+                description: 'Период, который открыт по умолчанию в окне мини-Wrapped. Внутри окна период переключается вкладками.',
                 default: 'week',
                 options: [
                     { value: 'day', label: 'Сегодня' },
@@ -34,7 +34,7 @@ export const settings = defineAddonSettings([
             topLimit: {
                 type: SettingType.NUMBER,
                 name: 'Размер топа',
-                description: 'Сколько позиций выводить в списках топ-треков и артистов.',
+                description: 'Сколько позиций выводить в списках топ-треков и исполнителей.',
                 default: 5,
                 min: 3,
                 max: 15,
