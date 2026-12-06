@@ -8,8 +8,10 @@
     "dev": "node ./scripts/dev-build.mjs",
     "build": "node ./node_modules/vite/bin/vite.js build",
     "typecheck": "node ./node_modules/typescript/bin/tsc --noEmit",
+    "test": "node --experimental-strip-types --test ./tests/*.test.ts",
     "build:modules": "node ./scripts/module-compile.mjs",
     "format": "oxfmt .",
+    "format:check": "oxfmt --check .",
     "sync": "node ./scripts/sync-addon.mjs",
     "build:sync": "yarn build && yarn sync"
   },

@@ -1,28 +1,33 @@
 import {
+    Button,
+    Caption,
     defineAddon,
     IconButton,
     logger,
     modals,
     notifications,
-    storage,
+    Tabs,
+    Text,
     Tooltip,
     type AddonApi,
     type CurrentTrack,
+    type RenderModalProps,
+    type TabItem,
 } from '@pulsesync/addon-sdk'
+import { useState, useSyncExternalStore } from 'react'
 
 import addonConfig from '../addon.config.mjs'
-import { settings } from './settings'
+import { settings } from './settings.ts'
 import {
     buildWrappedSummary,
-    clearWrappedStore,
-    createEmptyStore,
+    didTrackLoopBack,
+    extractPositionSeconds,
     formatDurationHuman,
-    loadWrappedStore,
-    recordListeningDelta,
-    saveWrappedStore,
+    normalizePeriod,
+    normalizeTrackId,
     type WrappedPeriod,
-    type WrappedStore,
-} from './stats'
+} from './stats.ts'
+import { createStoreController } from './store-controller.ts'
 
 const PERIOD_LABELS: Record<WrappedPeriod, string> = {
     day: 'Сегодня',
@@ -31,34 +36,170 @@ const PERIOD_LABELS: Record<WrappedPeriod, string> = {
     all: 'За всё время',
 }
 
-let liveStore: WrappedStore = createEmptyStore()
+const PERIOD_TAB_ITEMS: readonly TabItem[] = [
+    { value: 'day', label: PERIOD_LABELS.day },
+    { value: 'week', label: PERIOD_LABELS.week },
+    { value: 'month', label: PERIOD_LABELS.month },
+    { value: 'all', label: PERIOD_LABELS.all },
+]
+
+const MAX_TICK_DELTA_SECONDS = 5
+const FLUSH_EVERY_DIRTY_TICKS = 10
+
+const storeController = createStoreController()
 
 function formatSummaryMessage(period: WrappedPeriod, topLimit: number): string {
-    const summary = buildWrappedSummary(liveStore, period, topLimit)
+    const safePeriod = normalizePeriod(period)
+    const summary = buildWrappedSummary(storeController.getSnapshot(), safePeriod, topLimit)
     if (summary.totalSeconds === 0 && summary.totalPlays === 0) {
-        return `Период: ${PERIOD_LABELS[period]}\n\nПока недостаточно данных. Послушай пару треков, и здесь появится твой топ.`
+        return `Период: ${PERIOD_LABELS[safePeriod]}\n\nПока недостаточно данных. Послушай пару треков, и здесь появится твой топ.`
     }
 
     const lines: string[] = [
-        `Период: ${PERIOD_LABELS[period]}`,
+        `Период: ${PERIOD_LABELS[safePeriod]}`,
         `Время: ${formatDurationHuman(summary.totalSeconds)} · Прослушиваний: ${summary.totalPlays} · Треков: ${summary.uniqueTracks}`,
     ]
 
     if (summary.topTracks.length > 0) {
         lines.push('', 'Топ треков:')
         summary.topTracks.forEach((track, index) => {
-            lines.push(`${index + 1}. ${track.artists} — ${track.title} (${formatDurationHuman(track.seconds)})`)
+            const playsSuffix = track.plays > 0 ? ` · ${track.plays} просл.` : ''
+            lines.push(`${index + 1}. ${track.artists} — ${track.title} (${formatDurationHuman(track.seconds)}${playsSuffix})`)
         })
     }
 
     if (summary.topArtists.length > 0) {
         lines.push('', 'Топ исполнителей:')
         summary.topArtists.forEach((artist, index) => {
-            lines.push(`${index + 1}. ${artist.name} (${formatDurationHuman(artist.seconds)})`)
+            const playsSuffix = artist.plays > 0 ? ` · ${artist.plays} просл.` : ''
+            lines.push(`${index + 1}. ${artist.name} (${formatDurationHuman(artist.seconds)}${playsSuffix})`)
         })
     }
 
     return lines.join('\n')
+}
+
+type WrappedModalProps = RenderModalProps & {
+    initialPeriod: WrappedPeriod
+    topLimit: number
+}
+
+function WrappedSummaryModal({ controller, initialPeriod, topLimit }: WrappedModalProps) {
+    const [selectedPeriod, setSelectedPeriod] = useState<WrappedPeriod>(initialPeriod)
+    const [confirmingReset, setConfirmingReset] = useState(false)
+    const [resetting, setResetting] = useState(false)
+
+    const store = useSyncExternalStore(storeController.subscribe, storeController.getSnapshot, storeController.getSnapshot)
+    const summary = buildWrappedSummary(store, selectedPeriod, topLimit)
+    const isEmpty = summary.totalSeconds === 0 && summary.totalPlays === 0
+
+    const handleReset = async () => {
+        if (resetting) return
+        setResetting(true)
+        try {
+            await storeController.clear()
+            setConfirmingReset(false)
+            await notifications.info('Статистика мини-Wrapped очищена')
+        } catch (error) {
+            logger.error('Не удалось очистить статистику мини-Wrapped', error)
+            await notifications.error('Не удалось очистить статистику')
+        } finally {
+            setResetting(false)
+        }
+    }
+
+    return (
+        <div style={{ display: 'grid', gap: '16px', minWidth: 0 }}>
+            <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '12px' }}>
+                <Caption as="div" size="l" weight="bold">
+                    PulseSync Wrapped Mini
+                </Caption>
+            </div>
+
+            <Tabs
+                label="Период сводки"
+                items={PERIOD_TAB_ITEMS}
+                value={selectedPeriod}
+                onChange={next => {
+                    setSelectedPeriod(normalizePeriod(next, selectedPeriod))
+                    setConfirmingReset(false)
+                }}
+            >
+                {isEmpty ? (
+                    <div style={{ padding: '8px 0' }}>
+                        <Text size="m">Пока недостаточно данных за этот период. Послушай пару треков, и здесь появится твой топ.</Text>
+                    </div>
+                ) : (
+                    <div style={{ display: 'grid', gap: '14px' }}>
+                        <Caption as="div" size="m" weight="medium">
+                            {`Время: ${formatDurationHuman(summary.totalSeconds)} · Прослушиваний: ${summary.totalPlays} · Треков: ${summary.uniqueTracks}`}
+                        </Caption>
+
+                        {summary.topTracks.length > 0 && (
+                            <div style={{ display: 'grid', gap: '6px' }}>
+                                <Caption as="div" size="m" weight="bold">
+                                    Топ треков
+                                </Caption>
+                                {summary.topTracks.map((track, index) => {
+                                    const playsText = track.plays > 0 ? ` · ${track.plays} просл.` : ''
+                                    return (
+                                        <Text key={track.id} as="div" size="s" lineClamp={1}>
+                                            {`${index + 1}. ${track.artists} — ${track.title} (${formatDurationHuman(track.seconds)}${playsText})`}
+                                        </Text>
+                                    )
+                                })}
+                            </div>
+                        )}
+
+                        {summary.topArtists.length > 0 && (
+                            <div style={{ display: 'grid', gap: '6px' }}>
+                                <Caption as="div" size="m" weight="bold">
+                                    Топ исполнителей
+                                </Caption>
+                                {summary.topArtists.map((artist, index) => {
+                                    const playsText = artist.plays > 0 ? ` · ${artist.plays} просл.` : ''
+                                    return (
+                                        <Text key={artist.name} as="div" size="s" lineClamp={1}>
+                                            {`${index + 1}. ${artist.name} (${formatDurationHuman(artist.seconds)}${playsText})`}
+                                        </Text>
+                                    )
+                                })}
+                            </div>
+                        )}
+                    </div>
+                )}
+            </Tabs>
+
+            {confirmingReset ? (
+                <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', justifyContent: 'space-between', gap: '8px' }}>
+                    <Caption as="span" size="s" weight="medium">
+                        Очистить всю историю без возврата?
+                    </Caption>
+                    <div style={{ display: 'flex', gap: '8px' }}>
+                        <Button variant="outline" size="s" disabled={resetting} onClick={() => setConfirmingReset(false)}>
+                            Отмена
+                        </Button>
+                        <Button color="primary" size="s" icon="bucket" disabled={resetting} onClick={handleReset}>
+                            Да, очистить
+                        </Button>
+                    </div>
+                </div>
+            ) : (
+                <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '8px' }}>
+                    <div>
+                        {(store.totalSeconds > 0 || store.totalPlays > 0) && (
+                            <Button variant="text" size="s" icon="reset" onClick={() => setConfirmingReset(true)}>
+                                Сбросить статистику
+                            </Button>
+                        )}
+                    </div>
+                    <Button color="primary" size="s" onClick={() => controller.close(false)}>
+                        Закрыть
+                    </Button>
+                </div>
+            )}
+        </div>
+    )
 }
 
 function PlayerBarButton() {
@@ -67,29 +208,16 @@ function PlayerBarButton() {
     if (!enabled) return null
 
     const openSummary = async () => {
-        const latest = await loadWrappedStore(storage)
-        liveStore = latest
-        const typedPeriod = period as WrappedPeriod
-
-        const wantsReset = await modals.confirm({
-            title: 'PulseSync Wrapped Mini',
-            message: formatSummaryMessage(typedPeriod, topLimit),
-            confirmLabel: 'Сбросить статистику',
-            cancelLabel: 'Закрыть',
-        })
-
-        if (!wantsReset) return
-
-        const confirmed = await modals.confirm({
-            title: 'Сбросить статистику?',
-            message: 'Вся локальная история прослушиваний мини-Wrapped будет очищена без возможности восстановления.',
-            confirmLabel: 'Да, очистить',
-            cancelLabel: 'Отмена',
-        })
-
-        if (confirmed) {
-            liveStore = await clearWrappedStore(storage)
-            await notifications.info('Статистика мини-Wrapped очищена')
+        const safePeriod = normalizePeriod(period)
+        try {
+            await modals.open(props => <WrappedSummaryModal {...props} initialPeriod={safePeriod} topLimit={topLimit} />)
+        } catch {
+            // Fallback for older host builds where custom modal rendering may be unavailable
+            await modals.alert({
+                title: 'PulseSync Wrapped Mini',
+                message: formatSummaryMessage(safePeriod, topLimit),
+                confirmLabel: 'Закрыть',
+            })
         }
     }
 
@@ -110,73 +238,111 @@ function PlayerBarButton() {
 }
 
 async function startTracker(api: AddonApi) {
-    liveStore = await loadWrappedStore(api.storage)
+    await storeController.init(api.storage, api.logger)
 
     let activeTrack: CurrentTrack | null = null
     let isPlaying = false
     let activeTrackId: string | null = null
     let sessionSeconds = 0
     let playCounted = false
-    let pendingDelta = 0
     let dirtyTicks = 0
+    let lastTickAt: number | null = null
+    let lastKnownPositionSec: number | null = null
 
-    const flush = async () => {
-        if (pendingDelta <= 0 && dirtyTicks === 0) return
-        pendingDelta = 0
-        dirtyTicks = 0
-        try {
-            await saveWrappedStore(api.storage, liveStore)
-        } catch (error) {
-            logger.error('Не удалось сохранить статистику Wrapped', error)
-        }
+    const resetSession = () => {
+        sessionSeconds = 0
+        playCounted = false
     }
 
-    const syncTrack = (track: CurrentTrack | null) => {
-        const nextId = track?.id ? String(track.id) : null
+    const unsubStoreCleared = storeController.onStoreCleared(() => {
+        resetSession()
+        dirtyTicks = 0
+    })
+
+    const flush = async () => {
+        dirtyTicks = 0
+        await storeController.flush(api.storage, api.logger)
+    }
+
+    const syncTrack = (track: CurrentTrack | null, positionSec?: number | null) => {
+        const nextId = track ? normalizeTrackId(track.id) || null : null
         if (nextId !== activeTrackId) {
             activeTrackId = nextId
-            sessionSeconds = 0
-            playCounted = false
+            resetSession()
+            lastKnownPositionSec = positionSec ?? null
+        } else if (positionSec !== undefined && positionSec !== null) {
+            // Detect Repeat-One or manual rewind back to the beginning after a play was already counted
+            if (playCounted && didTrackLoopBack(lastKnownPositionSec, positionSec)) {
+                resetSession()
+            }
+            lastKnownPositionSec = positionSec
         }
-        activeTrack = track
+        activeTrack = nextId ? track : null
     }
 
     try {
         const snapshot = await api.player.getSnapshot()
         isPlaying = Boolean(snapshot?.isPlaying)
-        syncTrack(snapshot?.track ?? null)
+        lastTickAt = isPlaying ? Date.now() : null
+        syncTrack(snapshot?.track ?? null, extractPositionSeconds(snapshot?.progress))
     } catch (error) {
-        logger.warn('Не удалось прочитать начальное состояние плеера', error)
+        api.logger.warn('Не удалось прочитать начальное состояние плеера', error)
     }
 
     const unsubPlayer = api.player.onChange(snapshot => {
         const wasPlaying = isPlaying
-        isPlaying = Boolean(snapshot?.isPlaying)
-        syncTrack(snapshot?.track ?? null)
-        if (wasPlaying && !isPlaying) {
+        const nextPlaying = Boolean(snapshot?.isPlaying)
+        const now = Date.now()
+
+        isPlaying = nextPlaying
+        if (!wasPlaying && nextPlaying) {
+            lastTickAt = now
+        } else if (wasPlaying && !nextPlaying) {
+            lastTickAt = null
+        }
+
+        syncTrack(snapshot?.track ?? null, extractPositionSeconds(snapshot?.progress))
+        if (wasPlaying && !nextPlaying) {
             void flush()
         }
     })
 
     const unsubTrack = api.player.onTrackChange(track => {
-        syncTrack(track)
-        void flush()
+        const prevTrackId = activeTrackId
+        syncTrack(track, 0)
+        if (isPlaying) {
+            lastTickAt = Date.now()
+        }
+        if (prevTrackId !== activeTrackId) {
+            void flush()
+        }
     })
 
     const stopInterval = api.setInterval(() => {
-        if (!isPlaying || !activeTrack) return
+        if (!isPlaying || !activeTrack) {
+            lastTickAt = null
+            return
+        }
 
-        sessionSeconds += 1
-        pendingDelta += 1
+        const now = Date.now()
+        const rawElapsedSec = lastTickAt === null ? 1 : (now - lastTickAt) / 1000
+        lastTickAt = now
+
+        const deltaSeconds = Math.min(MAX_TICK_DELTA_SECONDS, Math.max(1, Math.round(rawElapsedSec)))
+        if (lastKnownPositionSec !== null) {
+            lastKnownPositionSec += deltaSeconds
+        }
+
+        sessionSeconds += deltaSeconds
         dirtyTicks += 1
 
         const threshold = Math.max(5, settings.store.minListenSeconds)
         const shouldCountPlay = !playCounted && sessionSeconds >= threshold
         if (shouldCountPlay) playCounted = true
 
-        liveStore = recordListeningDelta(liveStore, activeTrack, 1, shouldCountPlay)
+        storeController.recordDelta(activeTrack, deltaSeconds, shouldCountPlay, now)
 
-        if (dirtyTicks >= 10 || shouldCountPlay) {
+        if (dirtyTicks >= FLUSH_EVERY_DIRTY_TICKS || shouldCountPlay) {
             void flush()
         }
     }, 1000)
@@ -185,7 +351,10 @@ async function startTracker(api: AddonApi) {
         stopInterval()
         unsubPlayer()
         unsubTrack()
-        void flush()
+        unsubStoreCleared()
+        void flush().finally(() => {
+            storeController.resetMemory()
+        })
     })
 }
 
@@ -203,16 +372,14 @@ export default defineAddon({
             label: 'Статистика в Wrapped',
             icon: 'chartUp',
             position: 'end',
-            onClick: async ({ track, api }) => {
-                const latest = await loadWrappedStore(api.storage)
-                const stat = latest.tracks[String(track.id)]
+            onClick: async ({ track }) => {
+                const trackId = normalizeTrackId(track.id)
+                const stat = trackId ? storeController.getSnapshot().tracks[trackId] : undefined
                 if (!stat) {
                     await notifications.info('Этот трек ещё не попадал в статистику Wrapped')
                     return
                 }
-                await notifications.info(
-                    `${stat.title}: ${stat.plays} просл. (${formatDurationHuman(stat.seconds)})`,
-                )
+                await notifications.info(`${stat.title}: ${stat.plays} просл. (${formatDurationHuman(stat.seconds)})`)
             },
         },
     ],

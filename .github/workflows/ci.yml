@@ -22,8 +22,14 @@ jobs:
       - name: Install dependencies
         run: yarn install
 
+      - name: Check formatting
+        run: yarn format:check
+
       - name: Typecheck
         run: yarn typecheck
+
+      - name: Run unit tests
+        run: yarn test
 
       - name: Build addon
         run: yarn build
