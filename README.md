@@ -27,6 +27,8 @@ yarn dev
 | --- | --- |
 | `yarn dev` | Разработка с автообновлением в PulseSync |
 | `yarn typecheck` | Проверка типов TypeScript |
+| `yarn test` | Запуск unit-тестов |
+| `yarn format:check` | Проверка форматирования кода (`oxfmt`) |
 | `yarn build` | Сборка в `dist/pulsesync-wrapped-mini` |
 | `yarn sync` | Установка собранного аддона с сохранением настроек |
 | `yarn build:sync` | Сборка и установка |
@@ -35,6 +37,8 @@ yarn dev
 
 - `addon.config.mjs` — метаданные и capabilities аддона.
 - `src/settings.ts` — схема настроек (`enabled`, `period`, `minListenSeconds`, `topLimit`).
-- `src/stats.ts` — локальное хранилище (`storage`) и агрегация статистики по периодам.
-- `src/main.tsx` — трекер воспроизведения, кнопка в плеере и пункт меню трека.
-- `.github/workflows/ci.yml` — автоматическая проверка типов и сборка на GitHub Actions.
+- `src/stats.ts` — локальное хранилище (`storage`), миграция/санитизация данных и агрегация статистики по периодам.
+- `src/store-controller.ts` — потокобезопасная координация in-memory стора, сериализация `flush`/`clear`.
+- `src/main.tsx` — трекер воспроизведения, интерактивное окно мини-Wrapped с вкладками периодов и пункт меню трека.
+- `tests/stats.test.ts` — unit-тесты расчёта статистики и контроллера хранилища.
+- `.github/workflows/ci.yml` — проверка форматирования, типов, тестов и сборка на GitHub Actions.

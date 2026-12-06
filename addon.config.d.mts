@@ -1,3 +1,5 @@
+import type { WebHostRequirements } from '@pulsesync/addon-sdk'
+
 declare const addonConfig: {
     id: string
     directoryName: string
@@ -5,7 +7,7 @@ declare const addonConfig: {
     description: string
     version: string
     author: string | string[]
-    type: 'web-addon' | 'script' | 'theme' | 'library' | string
+    type?: 'web-addon' | 'script' | 'theme' | 'library' | string
     image: string
     banner: string
     libraryLogo: string
@@ -13,6 +15,8 @@ declare const addonConfig: {
     dependencies: string[]
     allowedUrls: string[]
     supportedVersions: string[]
+    requirements?: WebHostRequirements
+    cssScope?: 'addon' | 'global'
 }
 
 export default addonConfig
