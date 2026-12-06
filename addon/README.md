@@ -1,9 +1,3 @@
-# PulseSync Addon Template
+# PulseSync Wrapped Mini
 
-Минимальный React `web-addon`, собранный через `@pulsesync/addon-sdk`.
-
-Файлы готового аддона:
-
-- `script.js`;
-- `script.css`;
-- `metadata.json` — метаданные и схема настроек, созданные SDK.
+Локальный мини-Wrapped для PulseSync: считает время прослушивания, топ треков и исполнителей за выбранный период прямо в клиенте.

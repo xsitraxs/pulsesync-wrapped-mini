@@ -1,12 +1,13 @@
 {
-  "name": "pulsesync-example-addon",
+  "name": "pulsesync-wrapped-mini",
   "version": "0.1.0",
   "private": true,
   "type": "module",
-  "description": "PulseSync React addon template built with the official SDK",
+  "description": "Personal mini-Wrapped listening statistics add-on for PulseSync",
   "scripts": {
     "dev": "node ./scripts/dev-build.mjs",
     "build": "node ./node_modules/vite/bin/vite.js build",
+    "typecheck": "node ./node_modules/typescript/bin/tsc --noEmit",
     "build:modules": "node ./scripts/module-compile.mjs",
     "format": "oxfmt .",
     "sync": "node ./scripts/sync-addon.mjs",
