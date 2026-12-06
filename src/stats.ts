@@ -44,6 +44,13 @@ const STORAGE_KEY = 'wrapped_stats_v1'
 const MAX_DAILY_RETENTION_DAYS = 365
 const MAX_TRACK_RECORDS = 5000
 
+/** Потолок wall-clock дельты, когда позиция плеера недоступна или не двигалась. */
+export const MAX_TICK_DELTA_SECONDS = 5
+/** Допуск при сравнении позиции плеера с wall-clock (страховка от seek-вперёд и дрейфа часов). */
+export const POSITION_GRACE_SECONDS = 3
+/** Позиция (сек), ниже которой рестарт трека считается новым проходом. */
+export const LOOP_RESTART_THRESHOLD_SEC = 5
+
 export function isWrappedPeriod(value: unknown): value is WrappedPeriod {
     return value === 'day' || value === 'week' || value === 'month' || value === 'all'
 }
@@ -73,7 +80,7 @@ export function didTrackLoopBack(
     prevPositionSec: number | null,
     nextPositionSec: number | null,
     minBackwardJumpSec = 10,
-    restartThresholdSec = 5,
+    restartThresholdSec = LOOP_RESTART_THRESHOLD_SEC,
 ): boolean {
     if (prevPositionSec === null || nextPositionSec === null) return false
     return (
@@ -81,6 +88,60 @@ export function didTrackLoopBack(
         prevPositionSec >= restartThresholdSec + minBackwardJumpSec &&
         prevPositionSec - nextPositionSec >= minBackwardJumpSec
     )
+}
+
+export type TickDeltaResult = {
+    /** Сколько секунд засчитать за этот тик (может быть дробным). */
+    readonly deltaSeconds: number
+    /** Базовая позиция для следующего тика. */
+    readonly nextPositionSec: number | null
+    /** true, если откат позиции означает рестарт трека (Repeat-One / перемотка в начало). */
+    readonly loopRestart: boolean
+}
+
+/**
+ * Считает дельту одного тика трекера.
+ *
+ * Источник истины — реальная позиция плеера: она переживает троттлинг setInterval в фоне
+ * и не засчитывает сон/паузу, когда позиция не двигалась. Wall-clock служит только
+ * потолком (защита от seek-вперёд) и запасным путём, когда progress недоступен.
+ */
+export function computeTickDelta(wallSeconds: number, livePositionSec: number | null, lastPositionSec: number | null): TickDeltaResult {
+    const safeWall = Number.isFinite(wallSeconds) && wallSeconds > 0 ? wallSeconds : 1
+    const cappedWallDelta = Math.min(MAX_TICK_DELTA_SECONDS, Math.max(1, Math.round(safeWall)))
+
+    if (livePositionSec !== null && lastPositionSec !== null) {
+        const positionDiff = livePositionSec - lastPositionSec
+        if (positionDiff > 0) {
+            // Позиция ушла вперёд — доверяем ей, но не больше wall + grace (seek вперёд не засчитываем).
+            return {
+                deltaSeconds: Math.min(positionDiff, safeWall + POSITION_GRACE_SECONDS),
+                nextPositionSec: livePositionSec,
+                loopRestart: false,
+            }
+        }
+        if (positionDiff < 0) {
+            // Откат (автоповтор или перемотка назад): не считаем, но ловим рестарт сессии.
+            return {
+                deltaSeconds: 0,
+                nextPositionSec: livePositionSec,
+                loopRestart: didTrackLoopBack(lastPositionSec, livePositionSec),
+            }
+        }
+        // Позиция не двигается (устаревший progress или буферизация): считаем по wall-часам
+        // и продвигаем базу на засчитанное, чтобы время не задвоилось при догоняющем обновлении.
+        return {
+            deltaSeconds: cappedWallDelta,
+            nextPositionSec: lastPositionSec + cappedWallDelta,
+            loopRestart: false,
+        }
+    }
+
+    // Позиции нет — legacy wall-clock путь с потолком MAX_TICK_DELTA_SECONDS.
+    if (lastPositionSec !== null) {
+        return { deltaSeconds: cappedWallDelta, nextPositionSec: lastPositionSec + cappedWallDelta, loopRestart: false }
+    }
+    return { deltaSeconds: cappedWallDelta, nextPositionSec: livePositionSec, loopRestart: false }
 }
 
 export function createEmptyStore(): WrappedStore {

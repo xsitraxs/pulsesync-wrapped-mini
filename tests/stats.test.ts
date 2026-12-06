@@ -5,6 +5,7 @@ import type { AddonStorage, CurrentTrack, StorageValue } from '@pulsesync/addon-
 
 import {
     buildWrappedSummary,
+    computeTickDelta,
     createEmptyStore,
     didTrackLoopBack,
     extractPositionSeconds,
@@ -12,10 +13,14 @@ import {
     getDateKey,
     getShiftedDateKey,
     loadWrappedStore,
+    MAX_TICK_DELTA_SECONDS,
     normalizePeriod,
     normalizeTrackId,
+    POSITION_GRACE_SECONDS,
     recordListeningDelta,
     sanitizeWrappedStore,
+    type TrackRecord,
+    type WrappedStore,
 } from '../src/stats.ts'
 import { createStoreController } from '../src/store-controller.ts'
 
@@ -214,4 +219,118 @@ test('formatDurationHuman formats seconds, minutes, and hours cleanly', () => {
     assert.equal(formatDurationHuman(45), '45 сек')
     assert.equal(formatDurationHuman(125), '2 мин 5 сек')
     assert.equal(formatDurationHuman(3661), '1 ч 1 мин')
+})
+
+test('computeTickDelta trusts playback position over a throttled wall clock', () => {
+    // Обычный тик ~1с: позиция согласована с wall-clock.
+    const normal = computeTickDelta(1, 11, 10)
+    assert.equal(normal.deltaSeconds, 1)
+    assert.equal(normal.nextPositionSec, 11)
+    assert.equal(normal.loopRestart, false)
+
+    // Таймер троттлился на 60с, но позиция реально ушла на 60с — считаем всё, не обрезая до 5.
+    const throttled = computeTickDelta(60, 70, 10)
+    assert.equal(throttled.deltaSeconds, 60)
+
+    // Скачок позиции вперёд (seek) при коротком тике ограничивается wall + grace.
+    const seek = computeTickDelta(1, 111, 10)
+    assert.equal(seek.deltaSeconds, 1 + POSITION_GRACE_SECONDS)
+    assert.equal(seek.nextPositionSec, 111)
+
+    // Откат к началу (Repeat-One): 0 секунд и флаг рестарта сессии.
+    const loop = computeTickDelta(1, 1, 175)
+    assert.equal(loop.deltaSeconds, 0)
+    assert.equal(loop.loopRestart, true)
+
+    // Позиция замерла (устаревший progress): считаем по wall-clock с потолком и двигаем базу.
+    const frozen = computeTickDelta(60, 10, 10)
+    assert.equal(frozen.deltaSeconds, MAX_TICK_DELTA_SECONDS)
+    assert.equal(frozen.nextPositionSec, 10 + MAX_TICK_DELTA_SECONDS)
+
+    // Позиция обновляется пачками: «phantom»-продвижение базы не задваивает время.
+    const burst1 = computeTickDelta(1, 10, 10)
+    assert.equal(burst1.deltaSeconds, 1)
+    const burst2 = computeTickDelta(1, 15, burst1.nextPositionSec)
+    assert.equal(burst2.deltaSeconds, 4)
+
+    // Позиции вовсе нет — legacy wall-clock путь с потолком.
+    const noPosition = computeTickDelta(60, null, null)
+    assert.equal(noPosition.deltaSeconds, MAX_TICK_DELTA_SECONDS)
+    assert.equal(noPosition.nextPositionSec, null)
+
+    // Сон системы: wall ушёл на час, но позиция не двигалась — не засчитываем.
+    const slept = computeTickDelta(3600, 100, 100)
+    assert.equal(slept.deltaSeconds, MAX_TICK_DELTA_SECONDS)
+})
+
+test('recordListeningDelta prunes daily buckets older than a year', () => {
+    const now = new Date(2026, 11, 6, 12, 0, 0).getTime()
+    const oldKey = getShiftedDateKey(now, 366)
+    const keepKey = getShiftedDateKey(now, 364)
+    const bucket = (date: string, seconds: number) => ({
+        date,
+        seconds,
+        plays: 1,
+        tracks: { t1: seconds },
+        trackPlays: { t1: 1 },
+        artists: { Автор: seconds },
+        artistPlays: { Автор: 1 },
+    })
+
+    let store: WrappedStore = {
+        ...createEmptyStore(),
+        daily: { [oldKey]: bucket(oldKey, 100), [keepKey]: bucket(keepKey, 50) },
+    }
+    store = recordListeningDelta(store, makeTrack('2', 'Свежий', ['Новый']), 10, false, now)
+
+    assert.equal(store.daily[oldKey], undefined)
+    assert.ok(store.daily[keepKey])
+    assert.ok(store.daily[getDateKey(now)])
+})
+
+test('pruneTrackRecords keeps the current track and the top listened tracks at the cap', () => {
+    const now = Date.now()
+    const tracks: Record<string, TrackRecord> = {}
+    for (let i = 0; i < 5000; i += 1) {
+        tracks[`t${i}`] = {
+            id: `t${i}`,
+            title: `Трек ${i}`,
+            artists: ['Автор'],
+            plays: 1,
+            seconds: i === 4999 ? 1 : 100 + i,
+            lastPlayedAt: now - (5000 - i) * 1000,
+        }
+    }
+
+    let store: WrappedStore = { ...createEmptyStore(), tracks }
+    store = recordListeningDelta(store, makeTrack('current', 'Новый', ['Свежий']), 10, true, now)
+
+    assert.equal(Object.keys(store.tracks).length, 5000)
+    assert.ok(store.tracks['current']) // текущий трек сохраняется принудительно
+    assert.ok(store.tracks['t4998'])
+    assert.equal(store.tracks['t4999'], undefined) // самый непопулярный вытеснен
+})
+
+test('buildWrappedSummary aggregates all-time stats from track records', () => {
+    const store: WrappedStore = {
+        version: 1,
+        totalSeconds: 300,
+        totalPlays: 4,
+        tracks: {
+            '1': { id: '1', title: 'Сияние', artists: ['Артист А'], plays: 3, seconds: 200, lastPlayedAt: 2 },
+            '2': { id: '2', title: 'Ночь', artists: ['Артист А', 'Артист Б'], plays: 1, seconds: 100, lastPlayedAt: 1 },
+        },
+        daily: {},
+    }
+
+    const summary = buildWrappedSummary(store, 'all', 5, Date.now())
+    assert.equal(summary.totalSeconds, 300)
+    assert.equal(summary.totalPlays, 4)
+    assert.equal(summary.uniqueTracks, 2)
+    assert.equal(summary.topTracks[0]?.id, '1')
+    assert.equal(summary.topArtists[0]?.name, 'Артист А')
+    assert.equal(summary.topArtists[0]?.seconds, 300)
+    assert.equal(summary.topArtists[0]?.plays, 4)
+    assert.equal(summary.topArtists[1]?.name, 'Артист Б')
+    assert.equal(summary.topArtists[1]?.seconds, 100)
 })

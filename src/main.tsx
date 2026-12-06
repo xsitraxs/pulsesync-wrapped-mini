@@ -20,9 +20,11 @@ import addonConfig from '../addon.config.mjs'
 import { settings } from './settings.ts'
 import {
     buildWrappedSummary,
+    computeTickDelta,
     didTrackLoopBack,
     extractPositionSeconds,
     formatDurationHuman,
+    LOOP_RESTART_THRESHOLD_SEC,
     normalizePeriod,
     normalizeTrackId,
     type WrappedPeriod,
@@ -43,10 +45,12 @@ const PERIOD_TAB_ITEMS: readonly TabItem[] = [
     { value: 'all', label: PERIOD_LABELS.all },
 ]
 
-const MAX_TICK_DELTA_SECONDS = 5
 const FLUSH_EVERY_DIRTY_TICKS = 10
 
 const storeController = createStoreController()
+
+// Защита от двойного клика: пока окно сводки открыто, повторное открытие не нужно.
+let summaryModalOpen = false
 
 function formatSummaryMessage(period: WrappedPeriod, topLimit: number): string {
     const safePeriod = normalizePeriod(period)
@@ -208,16 +212,22 @@ function PlayerBarButton() {
     if (!enabled) return null
 
     const openSummary = async () => {
-        const safePeriod = normalizePeriod(period)
+        if (summaryModalOpen) return
+        summaryModalOpen = true
         try {
-            await modals.open(props => <WrappedSummaryModal {...props} initialPeriod={safePeriod} topLimit={topLimit} />)
-        } catch {
-            // Fallback for older host builds where custom modal rendering may be unavailable
-            await modals.alert({
-                title: 'PulseSync Wrapped Mini',
-                message: formatSummaryMessage(safePeriod, topLimit),
-                confirmLabel: 'Закрыть',
-            })
+            const safePeriod = normalizePeriod(period)
+            try {
+                await modals.open(props => <WrappedSummaryModal {...props} initialPeriod={safePeriod} topLimit={topLimit} />)
+            } catch {
+                // Fallback for older host builds where custom modal rendering may be unavailable
+                await modals.alert({
+                    title: 'PulseSync Wrapped Mini',
+                    message: formatSummaryMessage(safePeriod, topLimit),
+                    confirmLabel: 'Закрыть',
+                })
+            }
+        } finally {
+            summaryModalOpen = false
         }
     }
 
@@ -271,8 +281,13 @@ async function startTracker(api: AddonApi) {
             resetSession()
             lastKnownPositionSec = positionSec ?? null
         } else if (positionSec !== undefined && positionSec !== null) {
-            // Detect Repeat-One or manual rewind back to the beginning after a play was already counted
-            if (playCounted && didTrackLoopBack(lastKnownPositionSec, positionSec)) {
+            // Detect Repeat-One or manual rewind back to the beginning after a play was already counted.
+            // Если предыдущая позиция никогда не наблюдалась, но пришёл явный рестарт (0с),
+            // тоже начинаем новую сессию — иначе повторы одного трека не засчитаются.
+            if (
+                playCounted &&
+                (didTrackLoopBack(lastKnownPositionSec, positionSec) || (lastKnownPositionSec === null && positionSec <= LOOP_RESTART_THRESHOLD_SEC))
+            ) {
                 resetSession()
             }
             lastKnownPositionSec = positionSec
@@ -318,33 +333,64 @@ async function startTracker(api: AddonApi) {
         }
     })
 
+    let tickBusy = false
+
     const stopInterval = api.setInterval(() => {
         if (!isPlaying || !activeTrack) {
             lastTickAt = null
             return
         }
+        // Предыдущий снапшот ещё в пути — не запускаем параллельные тики.
+        if (tickBusy) return
 
         const now = Date.now()
-        const rawElapsedSec = lastTickAt === null ? 1 : (now - lastTickAt) / 1000
+        const wallSeconds = lastTickAt === null ? 1 : (now - lastTickAt) / 1000
         lastTickAt = now
+        const trackIdAtTick = activeTrackId
+        tickBusy = true
 
-        const deltaSeconds = Math.min(MAX_TICK_DELTA_SECONDS, Math.max(1, Math.round(rawElapsedSec)))
-        if (lastKnownPositionSec !== null) {
-            lastKnownPositionSec += deltaSeconds
-        }
+        void (async () => {
+            try {
+                // Реальная позиция плеера надёжнее wall-clock: не теряет время при троттлинге
+                // таймера в фоне и не засчитывает сон/паузу, когда позиция не двигалась.
+                // Таймаут страхует от зависшего RPC — иначе тик потерялся бы навсегда.
+                let livePositionSec: number | null = null
+                try {
+                    const snapshot = await Promise.race([
+                        api.player.getSnapshot(),
+                        new Promise<Awaited<ReturnType<typeof api.player.getSnapshot>> | null>(resolve => {
+                            api.setTimeout(() => resolve(null), 1000)
+                        }),
+                    ])
+                    livePositionSec = extractPositionSeconds(snapshot?.progress)
+                } catch {
+                    // Плеер недоступен — computeTickDelta откатится на wall-clock с потолком.
+                }
 
-        sessionSeconds += deltaSeconds
-        dirtyTicks += 1
+                // Смена трека во время ожидания снапшота: не приписываем прошлому треку время нового.
+                if (activeTrackId !== trackIdAtTick) return
 
-        const threshold = Math.max(5, settings.store.minListenSeconds)
-        const shouldCountPlay = !playCounted && sessionSeconds >= threshold
-        if (shouldCountPlay) playCounted = true
+                const tick = computeTickDelta(wallSeconds, livePositionSec, lastKnownPositionSec)
+                lastKnownPositionSec = tick.nextPositionSec
+                if (tick.loopRestart) resetSession()
 
-        storeController.recordDelta(activeTrack, deltaSeconds, shouldCountPlay, now)
+                const deltaSeconds = tick.deltaSeconds
+                sessionSeconds += deltaSeconds
+                dirtyTicks += 1
 
-        if (dirtyTicks >= FLUSH_EVERY_DIRTY_TICKS || shouldCountPlay) {
-            void flush()
-        }
+                const threshold = Math.max(5, settings.store.minListenSeconds)
+                const shouldCountPlay = !playCounted && sessionSeconds >= threshold
+                if (shouldCountPlay) playCounted = true
+
+                storeController.recordDelta(activeTrack, deltaSeconds, shouldCountPlay, now)
+
+                if (dirtyTicks >= FLUSH_EVERY_DIRTY_TICKS || shouldCountPlay) {
+                    void flush()
+                }
+            } finally {
+                tickBusy = false
+            }
+        })()
     }, 1000)
 
     api.onCleanup(() => {
@@ -352,9 +398,17 @@ async function startTracker(api: AddonApi) {
         unsubPlayer()
         unsubTrack()
         unsubStoreCleared()
-        void flush().finally(() => {
-            storeController.resetMemory()
-        })
+        void (async () => {
+            try {
+                await flush()
+                // Один повтор: если запись не удалась, флаг dirty останется true.
+                if (storeController.isDirty()) await flush()
+            } catch (error) {
+                api.logger.warn('Не удалось сохранить статистику Wrapped при остановке', error)
+            } finally {
+                storeController.resetMemory()
+            }
+        })()
     })
 }
 
